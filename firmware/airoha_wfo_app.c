@@ -19,6 +19,7 @@
 extern const struct npu_wfo_backend_ops *const __npu_wfo_backends_start[];
 extern const struct npu_wfo_backend_ops *const __npu_wfo_backends_end[];
 static const struct npu_wfo_backend_ops *g_wfo_backend;
+static struct wfo_ba_table g_ba_table;
 
 static const struct npu_wfo_backend_ops *wfo_find_backend(uint32_t profile)
 {
@@ -50,6 +51,18 @@ _Static_assert(NPU_SHMEM_OFF_WFO_CTRL == WFO_SHMEM_CTRL_OFF, "wfo layout");
 
 #define WFO_RING_MASK (WFO_TX_RING_SIZE - 1u)
 
+static void wfo_sync_ba_counters(void)
+{
+    volatile struct npu_wfo_ctrl *c = WFO_CTRL;
+
+    c->ba_active_sessions = g_ba_table.active;
+    c->ba_add_ok = g_ba_table.add_ok;
+    c->ba_add_err = g_ba_table.add_err;
+    c->ba_del_ok = g_ba_table.del_ok;
+    c->ba_flush_count = g_ba_table.flush_count;
+    npu_fence_rw_w();
+}
+
 static int wfo_ctrl_init(void)
 {
     volatile struct npu_wfo_ctrl *c = WFO_CTRL;
@@ -79,6 +92,12 @@ static int wfo_ctrl_init(void)
     c->supported_rings = WFO_CAP_GENERIC_TX | WFO_CAP_GENERIC_RX |
                          WFO_CAP_SITE_QLIMIT | WFO_CAP_SITE_CODEL;
     c->unsupported_rings = WFO_CAP_SILICON_RRO;
+    c->ba_active_sessions = 0u;
+    c->ba_add_ok = 0u;
+    c->ba_add_err = 0u;
+    c->ba_del_ok = 0u;
+    c->ba_flush_count = 0u;
+    npu_wfo_ba_init(&g_ba_table);
     if (!g_wfo_backend)
         g_wfo_backend = wfo_find_backend(npu_sh.wifi_profile);
     if (g_wfo_backend) {
@@ -216,6 +235,70 @@ static int wfo_rx_init(uint32_t hart_id)
     return NPU_RPC_OK;
 }
 
+static int wfo_ba_mbox(struct airoha_npu_mbox_slot *slot, uint16_t len)
+{
+    struct wfo_cmd *cmd = (struct wfo_cmd *)slot->payload;
+    uint32_t rc;
+
+    switch (slot->cmd_opcode) {
+    case WFO_CMD_BA_ADD: {
+        struct wfo_ba_session_op op;
+
+        if (len < sizeof(*cmd))
+            return NPU_RPC_EINVAL;
+        op.wcid = cmd->site_id;
+        op.tid = cmd->arg[0];
+        op.ssn = cmd->arg[1];
+        op.win_size = cmd->arg[2];
+        op.mode = cmd->arg[3] & 0xFFu;
+        op.flags = (cmd->arg[3] >> 8) & 0xFFFFu;
+        /* Keep unverified PCIe/WED MMIO out of silicon writes: this tracks
+         * clean-room BA (Kite) / RRO (Eagle) session state in software until
+         * hardware-validated backend register sequences are registered. */
+        rc = npu_wfo_ba_add(&g_ba_table, &op);
+        wfo_sync_ba_counters();
+        wfo_fill_rsp(slot, WFO_CMD_BA_ADD, rc, op.wcid, op.tid);
+        return (rc == WFO_ERR_OK) ? NPU_RPC_OK : NPU_RPC_EINVAL;
+    }
+    case WFO_CMD_BA_DEL:
+        if (len < sizeof(*cmd))
+            return NPU_RPC_EINVAL;
+        rc = npu_wfo_ba_del(&g_ba_table, cmd->site_id, cmd->arg[0]);
+        wfo_sync_ba_counters();
+        wfo_fill_rsp(slot, WFO_CMD_BA_DEL, rc, cmd->site_id, cmd->arg[0]);
+        return (rc == WFO_ERR_OK) ? NPU_RPC_OK : NPU_RPC_EINVAL;
+    case WFO_CMD_BA_FLUSH: {
+        uint32_t wcid;
+        uint32_t flushed;
+
+        if (len < sizeof(*cmd))
+            return NPU_RPC_EINVAL;
+        wcid = cmd->site_id;
+        flushed = npu_wfo_ba_flush(&g_ba_table, wcid);
+        wfo_sync_ba_counters();
+        wfo_fill_rsp(slot, WFO_CMD_BA_FLUSH, WFO_ERR_OK, wcid, flushed);
+        return NPU_RPC_OK;
+    }
+    case WFO_CMD_BA_STATS: {
+        struct wfo_cmd_rsp *rsp = (struct wfo_cmd_rsp *)slot->payload;
+
+        wfo_fill_rsp(slot, WFO_CMD_BA_STATS, WFO_ERR_OK,
+                     WFO_BA_MAX_SESSIONS, g_ba_table.active);
+        rsp->data[0] = g_ba_table.active;
+        rsp->data[1] = g_ba_table.add_ok;
+        rsp->data[2] = g_ba_table.add_err;
+        rsp->data[3] = g_ba_table.del_ok;
+        rsp->data[4] = g_ba_table.flush_count;
+        rsp->data[5] = g_ba_table.dup_rejects;
+        rsp->data[6] = g_ba_table.full_rejects;
+        rsp->data[7] = WFO_CTRL->wifi_profile;
+        return NPU_RPC_OK;
+    }
+    default:
+        return NPU_RPC_ENOTSUP;
+    }
+}
+
 static int wfo_rx_on_mbox(uint32_t hart_id, void *payload, uint16_t len)
 {
     struct airoha_npu_mbox_slot *slot = (struct airoha_npu_mbox_slot *)payload;
@@ -233,6 +316,11 @@ static int wfo_rx_on_mbox(uint32_t hart_id, void *payload, uint16_t len)
     case WFO_CMD_GET_STATS:
         wfo_fill_stats(slot);
         return NPU_RPC_OK;
+    case WFO_CMD_BA_ADD:
+    case WFO_CMD_BA_DEL:
+    case WFO_CMD_BA_FLUSH:
+    case WFO_CMD_BA_STATS:
+        return wfo_ba_mbox(slot, len);
     default:
         return NPU_RPC_ENOTSUP;
     }

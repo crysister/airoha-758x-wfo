@@ -22,7 +22,12 @@ struct airoha_wfo_mt76_sta_info {
     __u32 delay_us;
     __u32 min_q;
     __u32 small_len;
+    __u32 iftype;         /* NL80211_IFTYPE_*; AP_VLAN returns -EOPNOTSUPP */
 };
+
+/* Reject interface types that must remain on the Linux software bridge
+ * (specifically NL80211_IFTYPE_AP_VLAN for WDS/Mesh child links). */
+int airoha_wfo_mt76_check_iftype(u32 iftype);
 
 /* Allocate a site table entry for a station wcid (0..1023).  Returns the
  * site index (0..31) or a negative errno (-ENODEV firmware not ready,

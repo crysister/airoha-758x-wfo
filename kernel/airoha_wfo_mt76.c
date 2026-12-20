@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/stddef.h>
 #include <linux/dma-mapping.h>
+#include <uapi/linux/nl80211.h>
 
 #include "airoha_wfo_internal.h"
 #include "airoha_wfo_mt76.h"
@@ -69,6 +70,24 @@ static void wfo_fill_default_site(struct npu_wfo_site *site,
     site->small_len = small;
 }
 
+int airoha_wfo_mt76_check_iftype(u32 iftype)
+{
+    struct airoha_wfo_dev *w = airoha_wfo_g;
+    unsigned long flags;
+
+    BUILD_BUG_ON(WFO_IFTYPE_AP_VLAN != NL80211_IFTYPE_AP_VLAN);
+    if (iftype == NL80211_IFTYPE_AP_VLAN) {
+        if (w) {
+            spin_lock_irqsave(&w->lock, flags);
+            w->ap_vlan_rejects++;
+            spin_unlock_irqrestore(&w->lock, flags);
+        }
+        return -EOPNOTSUPP;
+    }
+    return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_wfo_mt76_check_iftype);
+
 int airoha_wfo_mt76_station_add(u16 wcid,
                                 const struct airoha_wfo_mt76_sta_info *info)
 {
@@ -82,6 +101,15 @@ int airoha_wfo_mt76_station_add(u16 wcid,
         return -ENODEV;
     if (wcid >= AIROHA_WFO_WCID_MAX)
         return -EINVAL;
+    /* WDS / Mesh AP_VLAN child interfaces stay on the Linux software bridge
+     * to prevent ARP/TX stalls. */
+    if (info && (info->iftype == NL80211_IFTYPE_AP_VLAN ||
+                 (info->flags & WFO_STA_F_AP_VLAN))) {
+        spin_lock_irqsave(&w->lock, flags);
+        w->ap_vlan_rejects++;
+        spin_unlock_irqrestore(&w->lock, flags);
+        return -EOPNOTSUPP;
+    }
     wfo_fill_default_site(&site, info);
     spin_lock_irqsave(&w->lock, flags);
     if (w->sta_map[wcid] >= 0) {

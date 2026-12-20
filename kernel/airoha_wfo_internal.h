@@ -16,6 +16,7 @@ struct airoha_wfo_dev {
     s16 sta_map[AIROHA_WFO_WCID_MAX];
     u32 tx_seq;
     u32 rx_seq;
+    u32 ap_vlan_rejects;
 };
 
 extern struct airoha_wfo_dev *airoha_wfo_g;

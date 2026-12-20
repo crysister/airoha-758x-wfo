@@ -68,7 +68,8 @@ struct airoha_wfo_info {
     __u32 tx_invalid;
     __u32 rx_processed;
     __u32 rx_invalid;
-    __u32 reserved[8];
+    __u32 ap_vlan_rejects;
+    __u32 reserved[7];
 };
 
 struct airoha_wfo_stats_req {

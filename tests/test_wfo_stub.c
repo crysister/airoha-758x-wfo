@@ -46,6 +46,39 @@ static int mock_kite_ring_cfg(uint32_t ring_id, uint32_t action,
     return 0;
 }
 
+static int mock_eagle_init_called;
+static uint32_t mock_eagle_last_ring;
+
+static int mock_eagle_init(uint32_t hart_id, uint32_t wifi_profile)
+{
+    (void)hart_id;
+    if (wifi_profile != 1u)
+        return -1;
+    mock_eagle_init_called++;
+    return 0;
+}
+
+static int mock_eagle_ring_cfg(uint32_t ring_id, uint32_t action,
+                               const uint32_t args[4])
+{
+    (void)action;
+    (void)args;
+    if (ring_id < WFO_RING_SILICON_EAGLE_RXDMAD ||
+        ring_id > WFO_RING_SILICON_EAGLE_MSDU_PAGE)
+        return -1;
+    mock_eagle_last_ring = ring_id;
+    return 0;
+}
+
+static const struct npu_wfo_backend_ops mock_eagle_ops = {
+    .name = "mock-eagle",
+    .abi_version = NPU_WFO_BACKEND_ABI_VERSION,
+    .family = WFO_BACKEND_EAGLE,
+    .caps = WFO_CAP_EAGLE_RRO | WFO_CAP_EAGLE_MSDU_PAGE | WFO_CAP_EAGLE_IND_CMD,
+    .init = mock_eagle_init,
+    .ring_cfg = mock_eagle_ring_cfg,
+};
+
 static const struct npu_wfo_backend_ops mock_kite_ops = {
     .name = "mock-kite",
     .abi_version = NPU_WFO_BACKEND_ABI_VERSION,
@@ -69,10 +102,13 @@ int main(void)
     CHECK(sizeof(struct npu_wfo_site) == 96u);
     CHECK(sizeof(struct npu_wfo_tx_desc) == 32u);
     CHECK(sizeof(struct npu_wfo_rx_desc) == 32u);
-    CHECK(sizeof(struct npu_wfo_ctrl) <= 256u);
+    CHECK(sizeof(struct npu_wfo_ctrl) == 232u);
     CHECK(sizeof(struct wfo_cmd_rsp) == 48u);
+    CHECK(sizeof(struct wfo_ba_session_op) == 24u);
+    CHECK(sizeof(struct wfo_ba_session_entry) == 24u);
+    CHECK(sizeof(struct wfo_ba_table) == 32u + (WFO_BA_MAX_SESSIONS * 24u));
 
-    /* 2. Backend vtable stub contract (Kite / Eagle) */
+    /* 2. Backend vtable stub contract (Kite / MT7996 vs Eagle / MT7992) */
     CHECK(mock_kite_ops.abi_version == NPU_WFO_BACKEND_ABI_VERSION);
     CHECK(mock_kite_ops.init(0u, 2u) == 0);
     CHECK(mock_kite_init_called == 1);
@@ -81,7 +117,106 @@ int main(void)
     CHECK(mock_kite_last_ring == WFO_RING_SILICON_KITE_TDMA);
     CHECK(mock_kite_ops.ring_cfg(WFO_RING_SILICON_EAGLE_RX0, WFO_RING_ACTION_ENABLE, args) != 0);
 
-    /* 3. Per-station queue-limit + CoDel decision algorithm */
+    CHECK(mock_eagle_ops.abi_version == NPU_WFO_BACKEND_ABI_VERSION);
+    CHECK(mock_eagle_ops.init(0u, 1u) == 0);
+    CHECK(mock_eagle_init_called == 1);
+    CHECK(mock_eagle_ops.init(0u, 2u) != 0);
+    CHECK(mock_eagle_ops.ring_cfg(WFO_RING_SILICON_EAGLE_MSDU_PAGE, WFO_RING_ACTION_ENABLE, args) == 0);
+    CHECK(mock_eagle_last_ring == WFO_RING_SILICON_EAGLE_MSDU_PAGE);
+    CHECK(mock_eagle_ops.ring_cfg(WFO_RING_SILICON_KITE_BA, WFO_RING_ACTION_ENABLE, args) != 0);
+    CHECK((mock_eagle_ops.caps & mock_kite_ops.caps) == 0u);
+
+    /* 3. WDS AP_VLAN software-bridge fallback policy check */
+    CHECK(npu_wfo_iftype_check(WFO_IFTYPE_UNSPECIFIED, 0u) == WFO_ERR_OK);
+    CHECK(npu_wfo_iftype_check(3u /* AP */, 0u) == WFO_ERR_OK);
+    CHECK(npu_wfo_iftype_check(WFO_IFTYPE_AP_VLAN, 0u) == WFO_ERR_AP_VLAN);
+    CHECK(npu_wfo_iftype_check(WFO_IFTYPE_UNSPECIFIED, WFO_STA_F_AP_VLAN) == WFO_ERR_AP_VLAN);
+
+    /* 4. Bounded BA / RRO session state machine */
+    {
+        struct wfo_ba_table tbl;
+        struct wfo_ba_session_op op;
+        struct wfo_ba_session_entry entry;
+        uint32_t i;
+
+        npu_wfo_ba_init(&tbl);
+        CHECK(tbl.active == 0u);
+
+        memset(&op, 0, sizeof(op));
+        op.wcid = 10u;
+        op.tid = 5u;
+        op.ssn = 4090u;
+        op.win_size = 64u;
+        op.mode = WFO_BA_MODE_BA_REORDER;
+        op.flags = WFO_BA_F_AMSDU;
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_OK);
+        CHECK(tbl.active == 1u);
+        CHECK(tbl.add_ok == 1u);
+
+        /* Duplicate (wcid, tid) rejected */
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_EXIST);
+        CHECK(tbl.dup_rejects == 1u);
+
+        /* Invalid parameter bounds */
+        op.wcid = WFO_BA_MAX_WCID + 1u;
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_EINVAL);
+        op.wcid = 10u;
+        op.tid = WFO_BA_MAX_TID + 1u;
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_EINVAL);
+        op.tid = 6u;
+        op.ssn = WFO_BA_SEQ_MOD;
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_EINVAL);
+        op.ssn = 0u;
+        op.win_size = 48u; /* not power-of-two */
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_EINVAL);
+        op.win_size = WFO_BA_MAX_WIN_SIZE * 2u;
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_EINVAL);
+        op.win_size = 64u;
+        op.mode = 9u;
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_EINVAL);
+
+        /* RX sequence tracking (wraparound inside window + out-of-window) */
+        CHECK(npu_wfo_ba_record_rx(&tbl, 10u, 5u, 4095u) == WFO_ERR_OK);
+        CHECK(npu_wfo_ba_record_rx(&tbl, 10u, 5u, 10u) == WFO_ERR_OK);
+        CHECK(npu_wfo_ba_record_rx(&tbl, 10u, 5u, 500u) == WFO_ERR_OK);
+        CHECK(npu_wfo_ba_lookup(&tbl, 10u, 5u, &entry) == WFO_ERR_OK);
+        CHECK(entry.rx_frames == 3u);
+        CHECK(entry.rx_oob == 1u);
+        CHECK(entry.last_seq == 500u);
+
+        /* Delete & missing delete */
+        CHECK(npu_wfo_ba_del(&tbl, 10u, 5u) == WFO_ERR_OK);
+        CHECK(npu_wfo_ba_del(&tbl, 10u, 5u) == WFO_ERR_ENOENT);
+        CHECK(tbl.active == 0u);
+        CHECK(tbl.del_ok == 1u);
+
+        /* Fill to max (64) and verify overflow rejection */
+        for (i = 0u; i < WFO_BA_MAX_SESSIONS; i++) {
+            op.wcid = i / 4u;
+            op.tid = i % 4u;
+            op.ssn = i;
+            op.win_size = 32u;
+            op.mode = (i & 1u) ? WFO_BA_MODE_RRO : WFO_BA_MODE_BA_REORDER;
+            op.flags = (i & 1u) ? WFO_BA_F_RRO_OFFLOAD : 0u;
+            CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_OK);
+        }
+        CHECK(tbl.active == WFO_BA_MAX_SESSIONS);
+        op.wcid = 500u;
+        op.tid = 0u;
+        CHECK(npu_wfo_ba_add(&tbl, &op) == WFO_ERR_FULL);
+        CHECK(tbl.full_rejects == 1u);
+
+        /* Per-WCID flush frees exactly 4 sessions */
+        CHECK(npu_wfo_ba_flush(&tbl, 2u) == 4u);
+        CHECK(tbl.active == WFO_BA_MAX_SESSIONS - 4u);
+
+        /* Flush-all clears remainder */
+        CHECK(npu_wfo_ba_flush(&tbl, WFO_BA_FLUSH_ALL) == WFO_BA_MAX_SESSIONS - 4u);
+        CHECK(tbl.active == 0u);
+        CHECK(tbl.flush_count == 2u);
+    }
+
+    /* 5. Per-station queue-limit + CoDel decision algorithm */
     memset(&site, 0, sizeof(site));
     site.valid = 1u;
     site.flags = WFO_SITE_F_VALID | WFO_SITE_F_LIMIT_EN;
@@ -93,7 +228,7 @@ int main(void)
     site.done = 2u;
     CHECK(npu_wfo_site_decide(&site, 1500u, 2000u) == WFO_DECIDE_PASS);
 
-    /* 4. Control block validation */
+    /* 6. Control block validation */
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.magic = WFO_CTRL_MAGIC;
     ctrl.version = WFO_PROTO_VERSION;

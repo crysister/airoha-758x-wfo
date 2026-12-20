@@ -19,6 +19,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/stddef.h>
+#include <uapi/linux/nl80211.h>
 
 #include "airoha_wfo_internal.h"
 #include "airoha_wfo_mt76.h"
@@ -142,6 +143,7 @@ static void wfo_fill_info(struct airoha_wfo_dev *w, struct airoha_wfo_info *info
     info->tx_invalid = wfo_rd32(w, c + offsetof(struct npu_wfo_ctrl, tx_invalid));
     info->rx_processed = wfo_rd32(w, c + offsetof(struct npu_wfo_ctrl, rx_processed));
     info->rx_invalid = wfo_rd32(w, c + offsetof(struct npu_wfo_ctrl, rx_invalid));
+    info->ap_vlan_rejects = w->ap_vlan_rejects;
 }
 
 static long airoha_wfo_ioctl(struct file *file, unsigned int cmd,
@@ -178,6 +180,12 @@ static long airoha_wfo_ioctl(struct file *file, unsigned int cmd,
             return -EINVAL;
         if (!airoha_wfo_ready(w))
             return -ENODEV;
+        if (req.site.flags & WFO_STA_F_AP_VLAN) {
+            spin_lock_irqsave(&w->lock, flags);
+            w->ap_vlan_rejects++;
+            spin_unlock_irqrestore(&w->lock, flags);
+            return -EOPNOTSUPP;
+        }
         memset(&site, 0, sizeof(site));
         site.valid = req.site.valid ? 1u : 0u;
         site.flags = req.site.flags & (WFO_SITE_F_VALID | WFO_SITE_F_LIMIT_EN |
@@ -335,6 +343,7 @@ static int __init airoha_wfo_init(void)
 
     BUILD_BUG_ON(sizeof(struct airoha_wfo_site_uapi) !=
                  sizeof(struct npu_wfo_site));
+    BUILD_BUG_ON(WFO_IFTYPE_AP_VLAN != NL80211_IFTYPE_AP_VLAN);
     w = kzalloc(sizeof(*w), GFP_KERNEL);
     if (!w)
         return -ENOMEM;

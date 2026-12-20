@@ -19,4 +19,19 @@ int npu_wfo_site_decide(struct npu_wfo_site *site, uint32_t len, uint32_t now_us
 void npu_wfo_site_reset_state(struct npu_wfo_site *site);
 int npu_wfo_tx_coalesce_check(const struct npu_wfo_ctrl *ctrl);
 
+/* Reject WDS / Mesh AP_VLAN interface offload so frames stay on SW bridge. */
+uint32_t npu_wfo_iftype_check(uint32_t iftype, uint32_t sta_flags);
+
+/* Bounded clean-room BA (Kite) / RRO (Eagle) session state machine. */
+void npu_wfo_ba_init(struct wfo_ba_table *tbl);
+uint32_t npu_wfo_ba_add(struct wfo_ba_table *tbl,
+                        const struct wfo_ba_session_op *op);
+uint32_t npu_wfo_ba_del(struct wfo_ba_table *tbl, uint32_t wcid, uint32_t tid);
+uint32_t npu_wfo_ba_flush(struct wfo_ba_table *tbl, uint32_t wcid);
+uint32_t npu_wfo_ba_lookup(const struct wfo_ba_table *tbl,
+                           uint32_t wcid, uint32_t tid,
+                           struct wfo_ba_session_entry *out);
+uint32_t npu_wfo_ba_record_rx(struct wfo_ba_table *tbl,
+                              uint32_t wcid, uint32_t tid, uint32_t seq);
+
 #endif /* ALGO_WFO_H */

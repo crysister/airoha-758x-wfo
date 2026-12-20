@@ -26,6 +26,13 @@
 #define WFO_SITE_F_TARGET_EN    (1u << 2)
 #define WFO_SITE_F_DELAY_EN     (1u << 3)
 
+/* Interface-type policy constants matching Linux NL80211_IFTYPE_*.
+ * AP_VLAN frames (WDS/Mesh 4-addr child interfaces) must always fall back to
+ * the Linux software bridge to prevent ARP/TX stalls. */
+#define WFO_IFTYPE_UNSPECIFIED  0u
+#define WFO_IFTYPE_AP_VLAN      4u
+#define WFO_STA_F_AP_VLAN       (1u << 16)
+
 /* npu_wfo_tx_desc.flags */
 #define WFO_TX_F_VALID          (1u << 0)
 #define WFO_TX_F_HOST           (1u << 1) /* frame came from host path */
@@ -133,9 +140,15 @@ struct npu_wfo_ctrl {
     /* capability masks: bit n corresponds to wfo_ring_id bit n */
     uint32_t supported_rings;
     uint32_t unsupported_rings;
-    uint32_t reserved[36];     /* pad to 128 bytes? total used below */
+    /* BA / RRO software session summary counters (mirrors g_ba_table) */
+    uint32_t ba_active_sessions;
+    uint32_t ba_add_ok;
+    uint32_t ba_add_err;
+    uint32_t ba_del_ok;
+    uint32_t ba_flush_count;
+    uint32_t reserved[31];     /* keeps sizeof(struct npu_wfo_ctrl) == 232B */
 };
-_Static_assert(sizeof(struct npu_wfo_ctrl) <= 256, "wfo ctrl fits 256B");
+_Static_assert(sizeof(struct npu_wfo_ctrl) == 232, "wfo ctrl is 232B");
 
 /* Ring identifiers used by the WFO mailbox RING_CFG command. */
 enum wfo_ring_id {
@@ -170,6 +183,10 @@ enum wfo_cmd_id {
     WFO_CMD_SITE_GET = 3,
     WFO_CMD_SITE_RESET = 4,
     WFO_CMD_GET_STATS = 5,
+    WFO_CMD_BA_ADD = 6,
+    WFO_CMD_BA_DEL = 7,
+    WFO_CMD_BA_FLUSH = 8,
+    WFO_CMD_BA_STATS = 9,
 };
 
 enum wfo_ring_action {
@@ -199,6 +216,63 @@ struct wfo_cmd_rsp {
 #define WFO_ERR_BAD_SITE         3u
 #define WFO_ERR_DISABLED         4u
 #define WFO_ERR_BUSY             5u
+#define WFO_ERR_FULL             6u
+#define WFO_ERR_EXIST            7u
+#define WFO_ERR_ENOENT           8u
+#define WFO_ERR_AP_VLAN          9u
+
+/* Bounded clean-room BA (Kite) / RRO (Eagle) session state machine ABI. */
+#define WFO_BA_MAX_SESSIONS      64u
+#define WFO_BA_MAX_TID           15u
+#define WFO_BA_MAX_WCID          1023u
+#define WFO_BA_MAX_WIN_SIZE      256u
+#define WFO_BA_SEQ_MOD           4096u
+#define WFO_BA_FLUSH_ALL         0xFFFFFFFFu
+
+#define WFO_BA_MODE_BA_REORDER   0u /* Kite  (MT7916 / MT7996) BA reorder */
+#define WFO_BA_MODE_RRO          1u /* Eagle (MT7991 / MT7992 / MT7993) RRO */
+
+#define WFO_BA_F_VALID           (1u << 0)
+#define WFO_BA_F_AMSDU           (1u << 1)
+#define WFO_BA_F_RRO_OFFLOAD     (1u << 2)
+
+struct wfo_ba_session_op {
+    uint32_t wcid;
+    uint32_t tid;
+    uint32_t ssn;
+    uint32_t win_size;
+    uint32_t mode;
+    uint32_t flags;
+};
+_Static_assert(sizeof(struct wfo_ba_session_op) == 24, "wfo ba op is 24B");
+
+struct wfo_ba_session_entry {
+    uint16_t wcid;
+    uint16_t tid;
+    uint16_t ssn;
+    uint16_t win_size;
+    uint8_t  valid;
+    uint8_t  mode;
+    uint16_t flags;
+    uint32_t rx_frames;
+    uint32_t rx_oob;
+    uint32_t last_seq;
+};
+_Static_assert(sizeof(struct wfo_ba_session_entry) == 24, "wfo ba entry is 24B");
+
+struct wfo_ba_table {
+    uint32_t active;
+    uint32_t add_ok;
+    uint32_t add_err;
+    uint32_t del_ok;
+    uint32_t flush_count;
+    uint32_t dup_rejects;
+    uint32_t full_rejects;
+    uint32_t reserved;
+    struct wfo_ba_session_entry entries[WFO_BA_MAX_SESSIONS];
+};
+_Static_assert(sizeof(struct wfo_ba_table) == 32 + (WFO_BA_MAX_SESSIONS * 24),
+               "wfo ba table size");
 
 /* SITE_SET/SITE_GET payload structures. */
 struct wfo_site_cfg {
