@@ -129,6 +129,17 @@ static int wfo_ring_cfg_common(struct airoha_npu_mbox_slot *slot, uint16_t len,
 
     if (len < sizeof(*cmd))
         return NPU_RPC_EINVAL;
+    if (wfo_silicon_ring(cmd->ring_id)) {
+        if (wanted_ring == WFO_RING_GENERIC_TX &&
+            g_wfo_backend && g_wfo_backend->ring_cfg &&
+            g_wfo_backend->ring_cfg(cmd->ring_id, cmd->action, cmd->arg) == 0) {
+            wfo_fill_rsp(slot, cmd->cmd, WFO_ERR_OK, cmd->ring_id,
+                         cmd->action);
+            return NPU_RPC_OK;
+        }
+        /* Do not overwrite slot->payload before the sibling app inspects it. */
+        return NPU_RPC_ENOTSUP;
+    }
     if (cmd->ring_id != wanted_ring) {
         /* Do not overwrite slot->payload before the sibling app inspects it. */
         return NPU_RPC_ENOTSUP;
@@ -151,11 +162,12 @@ static int wfo_caps_rsp(struct airoha_npu_mbox_slot *slot, uint16_t len,
 {
     struct wfo_cmd_rsp *rsp = (struct wfo_cmd_rsp *)slot->payload;
 
+    (void)len;
     wfo_fill_rsp(slot, WFO_CMD_GET_CAPS, WFO_ERR_OK, 0u, caps);
     rsp->data[0] = WFO_PROTO_VERSION;
     rsp->data[1] = WFO_MAX_SITES;
     rsp->data[2] = WFO_CTRL->wifi_profile;
-    rsp->data[3] = WFO_CAP_SILICON_RRO;
+    rsp->data[3] = WFO_CTRL->unsupported_rings;
     rsp->data[4] = WFO_TX_RING_SIZE;
     rsp->data[5] = WFO_RX_RING_SIZE;
     return NPU_RPC_OK;
@@ -214,7 +226,8 @@ static int wfo_rx_on_mbox(uint32_t hart_id, void *payload, uint16_t len)
     switch (slot->cmd_opcode) {
     case WFO_CMD_GET_CAPS:
         return wfo_caps_rsp(slot, len, WFO_CAP_GENERIC_RX | WFO_CAP_SITE_QLIMIT |
-                              WFO_CAP_SITE_CODEL);
+                              WFO_CAP_SITE_CODEL |
+                              (g_wfo_backend ? g_wfo_backend->caps : 0u));
     case WFO_CMD_RING_CFG:
         return wfo_ring_cfg_common(slot, len, WFO_RING_GENERIC_RX);
     case WFO_CMD_GET_STATS:
@@ -368,7 +381,8 @@ static int wfo_tx_on_mbox(uint32_t hart_id, void *payload, uint16_t len)
     switch (slot->cmd_opcode) {
     case WFO_CMD_GET_CAPS:
         return wfo_caps_rsp(slot, len, WFO_CAP_GENERIC_TX |
-                              WFO_CAP_SITE_QLIMIT | WFO_CAP_SITE_CODEL);
+                              WFO_CAP_SITE_QLIMIT | WFO_CAP_SITE_CODEL |
+                              (g_wfo_backend ? g_wfo_backend->caps : 0u));
     case WFO_CMD_RING_CFG:
         return wfo_ring_cfg_common(slot, len, WFO_RING_GENERIC_TX);
     case WFO_CMD_SITE_SET:

@@ -178,7 +178,8 @@ int airoha_wfo_mt76_tx_done(u16 wcid, u32 frames)
 }
 EXPORT_SYMBOL_GPL(airoha_wfo_mt76_tx_done);
 
-static int wfo_submit_desc(unsigned int ring_off, unsigned int ctrl_en_off,
+static int wfo_submit_desc(unsigned int ring_off, unsigned int ring_size,
+                           unsigned int ctrl_en_off,
                            unsigned int ctrl_head_off, unsigned int ctrl_tail_off,
                            u16 wcid, u32 cookie, dma_addr_t data, u32 len,
                            u32 flags, u32 *seq)
@@ -209,12 +210,12 @@ static int wfo_submit_desc(unsigned int ring_off, unsigned int ctrl_en_off,
     }
     head = readl(ctrl + ctrl_head_off);
     tail = readl(ctrl + ctrl_tail_off);
-    if ((tail - head) >= WFO_TX_RING_SIZE) {
+    if ((tail - head) >= ring_size) {
         spin_unlock_irqrestore(&w->lock, irqflags);
         return -ENOSPC;
     }
     desc = (u8 __iomem *)w->base + ring_off +
-           (tail & (WFO_TX_RING_SIZE - 1u)) * 32u;
+           (tail & (ring_size - 1u)) * 32u;
     writel(cookie, desc + 0);
     writel((u32)data, desc + 4);
     writel(len, desc + 8);
@@ -237,7 +238,7 @@ int airoha_wfo_mt76_tx_submit(u16 wcid, u32 cookie, dma_addr_t data, u32 len,
 
     if (!w)
         return -ENODEV;
-    return wfo_submit_desc(WFO_SHMEM_TX_RING_OFF,
+    return wfo_submit_desc(WFO_SHMEM_TX_RING_OFF, WFO_TX_RING_SIZE,
                            offsetof(struct npu_wfo_ctrl, tx_enabled),
                            offsetof(struct npu_wfo_ctrl, tx_head),
                            offsetof(struct npu_wfo_ctrl, tx_tail),
@@ -252,7 +253,7 @@ int airoha_wfo_mt76_rx_submit(u16 wcid, u32 cookie, dma_addr_t data, u32 len,
 
     if (!w)
         return -ENODEV;
-    return wfo_submit_desc(WFO_SHMEM_RX_RING_OFF,
+    return wfo_submit_desc(WFO_SHMEM_RX_RING_OFF, WFO_RX_RING_SIZE,
                            offsetof(struct npu_wfo_ctrl, rx_enabled),
                            offsetof(struct npu_wfo_ctrl, rx_head),
                            offsetof(struct npu_wfo_ctrl, rx_tail),

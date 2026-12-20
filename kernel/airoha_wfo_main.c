@@ -21,7 +21,11 @@
 #include <linux/stddef.h>
 
 #include "airoha_wfo_internal.h"
+#include "airoha_wfo_mt76.h"
 #include "airoha_wfo_uapi.h"
+#if __has_include(<linux/airoha_soc_bus.h>)
+#include <linux/airoha_soc_bus.h>
+#endif
 
 /* Defaults applied to a new station site (module parameters). */
 unsigned int wfo_limit_frames = 8192;
@@ -287,6 +291,42 @@ static struct miscdevice airoha_wfo_misc = {
     .fops = &airoha_wfo_fops,
 };
 
+#ifdef AIROHA_SOC_BUS_HAS_WFO_STUB
+static int airoha_wfo_dp_sta_add(u16 wcid, u32 flags, u32 limit_frames)
+{
+    struct airoha_wfo_mt76_sta_info info = {
+        .flags = flags,
+        .limit_frames = limit_frames,
+    };
+
+    return airoha_wfo_mt76_station_add(wcid, &info);
+}
+
+static u32 airoha_wfo_dp_get_caps(void)
+{
+    struct airoha_wfo_dev *w = airoha_wfo_g;
+
+    if (!w || !airoha_wfo_ready(w))
+        return 0;
+    return wfo_rd32(w, WFO_SHMEM_CTRL_OFF +
+                       offsetof(struct npu_wfo_ctrl, supported_rings));
+}
+
+static struct airoha_wfo_dp_ops airoha_wfo_dp_ops_g = {
+    .abi_version = AIROHA_WFO_DP_ABI_VERSION,
+    .backend_family = AIROHA_WFO_BACKEND_GENERIC,
+    .caps = WFO_CAP_GENERIC_TX | WFO_CAP_GENERIC_RX |
+            WFO_CAP_SITE_QLIMIT | WFO_CAP_SITE_CODEL,
+    .sta_add = airoha_wfo_dp_sta_add,
+    .sta_del = airoha_wfo_mt76_station_del,
+    .tx_done = airoha_wfo_mt76_tx_done,
+    .tx_submit = airoha_wfo_mt76_tx_submit,
+    .rx_submit = airoha_wfo_mt76_rx_submit,
+    .get_caps = airoha_wfo_dp_get_caps,
+};
+static bool airoha_wfo_dp_registered;
+#endif
+
 static int __init airoha_wfo_init(void)
 {
     struct airoha_wfo_dev *w;
@@ -306,13 +346,23 @@ static int __init airoha_wfo_init(void)
         kfree(w);
         return -ENOMEM;
     }
+    airoha_wfo_g = w;
     ret = misc_register(&airoha_wfo_misc);
     if (ret) {
+        airoha_wfo_g = NULL;
         iounmap(w->base);
         kfree(w);
         return ret;
     }
-    airoha_wfo_g = w;
+#ifdef AIROHA_SOC_BUS_HAS_WFO_STUB
+    if (airoha_wfo_ready(w))
+        airoha_wfo_dp_ops_g.caps = airoha_wfo_dp_get_caps();
+    ret = airoha_register_wfo_dp_ops(&airoha_wfo_dp_ops_g);
+    if (!ret)
+        airoha_wfo_dp_registered = true;
+    else
+        pr_warn("airoha-wfo: airoha_register_wfo_dp_ops failed: %d\n", ret);
+#endif
     pr_info("airoha-wfo: mapped shared SRAM, firmware_ready=%d\n",
             airoha_wfo_ready(w));
     return 0;
@@ -322,6 +372,12 @@ static void __exit airoha_wfo_exit(void)
 {
     struct airoha_wfo_dev *w = airoha_wfo_g;
 
+#ifdef AIROHA_SOC_BUS_HAS_WFO_STUB
+    if (airoha_wfo_dp_registered) {
+        airoha_unregister_wfo_dp_ops(&airoha_wfo_dp_ops_g);
+        airoha_wfo_dp_registered = false;
+    }
+#endif
     misc_deregister(&airoha_wfo_misc);
     airoha_wfo_g = NULL;
     if (w) {
