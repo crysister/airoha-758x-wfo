@@ -11,7 +11,15 @@ MT7996_SRC := ../firmware/backend_mt7996_pool.c \
               ../firmware/backend_mt7996_tx.c \
               ../firmware/backend_mt7996_ctrl.c
 
-all: test_wfo_stub test_mt7996_wfo_sim
+HAS_NPU_HEADERS := $(wildcard $(NPU_FW_INC)/npu_shared.h)
+
+ifeq ($(HAS_NPU_HEADERS),)
+ALL_TARGETS := test_wfo_stub
+else
+ALL_TARGETS := test_wfo_stub test_mt7996_wfo_sim
+endif
+
+all: $(ALL_TARGETS)
 
 test_wfo_stub: test_wfo_stub.c ../firmware/algo_wfo.c ../include/airoha_wfo_backend.h ../include/wfo_protocol.h ../include/wfo_layout.h ../firmware/algo_wfo.h
 	$(CC) $(CFLAGS) test_wfo_stub.c ../firmware/algo_wfo.c -o $@
@@ -19,9 +27,13 @@ test_wfo_stub: test_wfo_stub.c ../firmware/algo_wfo.c ../include/airoha_wfo_back
 test_mt7996_wfo_sim: test_mt7996_wfo_sim.c $(MT7996_SRC) ../include/mt7996_wfo_hw.h
 	$(CC) $(SIM_CFLAGS) test_mt7996_wfo_sim.c $(MT7996_SRC) -o $@
 
-run: test_wfo_stub test_mt7996_wfo_sim
+run: $(ALL_TARGETS)
 	./test_wfo_stub
+ifneq ($(HAS_NPU_HEADERS),)
 	./test_mt7996_wfo_sim
+else
+	@echo "[SKIP] test_mt7996_wfo_sim: sibling airoha-packages headers not present (override NPU_FW_INC/SOC_SPECS_INC)"
+endif
 
 clean:
 	rm -f test_wfo_stub test_mt7996_wfo_sim
